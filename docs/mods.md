@@ -483,6 +483,10 @@ device-native mod code runs with device privileges.
   `tg_ui_open_canvas()` gives only the fonts and the canvas, no screen and no buttons: for a
   picture the program publishes itself, such as the overlay card (`tg_popup.h` frames in
   `$TG_RUN_ROOT/display/overlay`, shown while it holds `display/overlay.lock`).
+  A language mod writes `<run>/ui/language` (`TG_FILE_UI_LANGUAGE`, UTF-8 lines
+  `English<TAB>translation`); every `tg_ui` program checks it once a second and draws a text found
+  there, or its pieces between ` · `, translated. Stored values stay English; without the file, nothing
+  changes.
   A theme can change shapes too: `tg_ui_set_style()` takes a `tg_style` (corner radii, bevelled
   edges, a band behind headings, check boxes, trackbars, a color for dialogs over a translucent
   card), and a version 2 palette file (`tg_style_file`) carries one after the palette. Colors have
