@@ -246,7 +246,7 @@ int tg_ui_line_height(tg_ui *ui, int font) {
  * tg_ui_text, tg_ui_text_width or a row is looked up whole, else in pieces: the parts between
  * " · ", a known label followed by its value ("Antennas All four"), a name followed by a known
  * word ("DJI Avata 2 on"). Without the file everything stays English. The file is checked at
- * most once a second, so a change shows at the next frame. */
+ * most once a second while text is drawn, so a change shows the next time a screen is drawn. */
 #define LANG_MAX_BYTES (256 * 1024)
 #define LANG_CHECK_MS 1000
 
@@ -256,9 +256,13 @@ static uint32_t lang_hash(const char *s, size_t n) {
     return h;
 }
 
-static void lang_drop(tg_ui *ui) {
-    free(ui->lang_buf);
-    free(ui->lang);
+/* The current dictionary becomes the old one, which lives until the next change: a translation
+ * that a caller still holds while it draws (text_fit, hint_line) is never freed under it. */
+static void lang_retire(tg_ui *ui) {
+    free(ui->lang_old_buf);
+    free(ui->lang_old);
+    ui->lang_old_buf = ui->lang_buf;
+    ui->lang_old = ui->lang;
     ui->lang_buf = NULL;
     ui->lang = NULL;
     ui->lang_n = 0;
@@ -272,7 +276,7 @@ static void lang_sync(tg_ui *ui) {
     tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_UI_LANGUAGE);
     struct stat st;
     if (stat(p, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > LANG_MAX_BYTES) {
-        if (ui->lang_stamp) lang_drop(ui);
+        if (ui->lang_stamp) lang_retire(ui);
         ui->lang_stamp = 0;
         return;
     }
@@ -280,14 +284,14 @@ static void lang_sync(tg_ui *ui) {
                       (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
     if (!stamp) stamp = 1;
     if (stamp == ui->lang_stamp) return;
-    ui->lang_stamp = stamp;
-    lang_drop(ui);
+    /* the stamp is kept only once the file is loaded: a failed read is tried again next second,
+     * and the dictionary before it stays meanwhile */
     FILE *f = fopen(p, "rbe");
     if (!f) return;
     char *buf = malloc((size_t)st.st_size + 1);
     size_t n = buf ? fread(buf, 1, (size_t)st.st_size, f) : 0;
     fclose(f);
-    if (!buf) return;
+    if (!buf || n != (size_t)st.st_size) { free(buf); return; }
     buf[n] = 0;
     int lines = 1;
     for (size_t i = 0; i < n; i++) lines += buf[i] == '\n';
@@ -306,9 +310,11 @@ static void lang_sync(tg_ui *ui) {
         }
         l = nl ? nl + 1 : NULL;
     }
+    lang_retire(ui);
     ui->lang_buf = buf;
     ui->lang = e;
     ui->lang_n = k;
+    ui->lang_stamp = stamp;
 }
 
 static const char *lang_find(tg_ui *ui, const char *s, size_t n) {
@@ -318,10 +324,12 @@ static const char *lang_find(tg_ui *ui, const char *s, size_t n) {
     return NULL;
 }
 
-/* one piece: whole, a known label and its value, or a name and a known last word */
-static void lang_piece(tg_ui *ui, const char *s, size_t n, char *out, size_t cap) {
+/* one piece: whole, a known label and its value, or a name and a known last word. -1 when the
+ * result does not fit out: the caller then keeps the text as it is. */
+static int lang_put(int w, size_t cap) { return w < 0 || (size_t)w >= cap ? -1 : 0; }
+static int lang_piece(tg_ui *ui, const char *s, size_t n, char *out, size_t cap) {
     const char *t = lang_find(ui, s, n);
-    if (t) { snprintf(out, cap, "%s", t); return; }
+    if (t) return lang_put(snprintf(out, cap, "%s", t), cap);
     for (size_t k = n - (n > 0); k > 0; k--) {
         if (s[k] != ' ' || s[k - 1] == ' ') continue;
         const char *head = lang_find(ui, s, k);
@@ -329,15 +337,14 @@ static void lang_piece(tg_ui *ui, const char *s, size_t n, char *out, size_t cap
         const char *rest = s + k + 1;
         size_t rn = n - k - 1;
         const char *rt = lang_find(ui, rest, rn);
-        if (rt) snprintf(out, cap, "%s %s", head, rt);
-        else snprintf(out, cap, "%s %.*s", head, (int)rn, rest);
-        return;
+        if (rt) return lang_put(snprintf(out, cap, "%s %s", head, rt), cap);
+        return lang_put(snprintf(out, cap, "%s %.*s", head, (int)rn, rest), cap);
     }
     const char *sp = NULL;
     for (size_t k = 0; k < n; k++) if (s[k] == ' ') sp = s + k;
     const char *last = sp ? lang_find(ui, sp + 1, n - (size_t)(sp + 1 - s)) : NULL;
-    if (last) snprintf(out, cap, "%.*s %s", (int)(sp - s), s, last);
-    else snprintf(out, cap, "%.*s", (int)n, s);
+    if (last) return lang_put(snprintf(out, cap, "%.*s %s", (int)(sp - s), s, last), cap);
+    return lang_put(snprintf(out, cap, "%.*s", (int)n, s), cap);
 }
 
 static const char *tr(tg_ui *ui, const char *s) {
@@ -356,7 +363,7 @@ static const char *tr(tg_ui *ui, const char *s) {
         while (lead < n && p[lead] == ' ') lead++;
         while (trail > lead && p[trail - 1] == ' ') trail--;
         char piece[256];
-        lang_piece(ui, p + lead, trail - lead, piece, sizeof piece);
+        if (lang_piece(ui, p + lead, trail - lead, piece, sizeof piece) < 0) return s;
         changed |= strncmp(piece, p + lead, trail - lead) != 0 || piece[trail - lead] != 0;
         int w = snprintf(out + used, cap - used, "%.*s%s%.*s%s", (int)lead, p, piece, (int)(n - trail), p + trail,
                          dot ? " · " : "");
@@ -368,13 +375,17 @@ static const char *tr(tg_ui *ui, const char *s) {
     return changed ? out : s;
 }
 
-int tg_ui_text_width(tg_ui *ui, int font, const char *s) {
+static int width_raw(tg_ui *ui, int font, const char *s) {
     if (font < 0 || font >= TG_FONT_COUNT || !s) return 0;
-    s = tr(ui, s);
     int w = 0;
     glyph_t g;
     while (*s) if (glyph(&ui->font[font], utf8_next(&s), &g) == 0) w += g.adv;
     return w;
+}
+
+int tg_ui_text_width(tg_ui *ui, int font, const char *s) {
+    if (font < 0 || font >= TG_FONT_COUNT || !s) return 0;
+    return width_raw(ui, font, tr(ui, s));
 }
 
 static int text_raw(tg_ui *ui, int font, int x, int y, const char *s, uint32_t argb);
@@ -406,10 +417,9 @@ static int text_raw(tg_ui *ui, int font, int x, int y, const char *s, uint32_t a
 }
 
 /* text cut to max_w with "…" */
-static int text_fit(tg_ui *ui, int font, int x, int y, const char *s, int max_w, uint32_t argb) {
+static int fit_raw(tg_ui *ui, int font, int x, int y, const char *s, int max_w, uint32_t argb) {
     if (!s || !*s || max_w <= 0) return 0;
-    s = tr(ui, s);
-    int ellipsis = tg_ui_text_width(ui, font, "…"), w = 0;
+    int ellipsis = width_raw(ui, font, "…"), w = 0;
     const char *p = s, *fit = s;
     while (*p) {
         glyph_t g;
@@ -428,6 +438,10 @@ static int text_fit(tg_ui *ui, int font, int x, int y, const char *s, int max_w,
     memcpy(buf, s, n);
     memcpy(buf + n, "…", sizeof "…");
     return text_raw(ui, font, x, y, buf, argb);
+}
+
+static int text_fit(tg_ui *ui, int font, int x, int y, const char *s, int max_w, uint32_t argb) {
+    return fit_raw(ui, font, x, y, tr(ui, s), max_w, argb);
 }
 
 /* ---- screens ----------------------------------------------------------- */
@@ -1015,7 +1029,7 @@ static const char *pane_keys(const tg_ui_item *it) {
 
 /* Keycaps use drawn arrows because the font atlases do not contain arrow glyphs. */
 static int hint_key(tg_ui *ui, int x, int y, const char *name, int dir) {
-    int h = 30, w = dir ? 30 : tg_ui_text_width(ui, TG_FONT_SMALL, name) + 12;
+    int h = 30, w = dir ? 30 : width_raw(ui, TG_FONT_SMALL, name) + 12;
     tg_ui_rect(ui, x, y, w, h, 5, C_PANE_CHIP);
     edge(ui, x, y, w, h, 5, 1, C_MUTED, 0);
     if (dir) {
@@ -1030,13 +1044,17 @@ static int hint_key(tg_ui *ui, int x, int y, const char *name, int dir) {
                 tg_ui_rect(ui, cx + (dir == TG_UI_LEFT ? i - 7 : 6 - i), cy - i - 1, 2, 2 * i + 2, 0, C_TEXT);
         }
     } else {
-        tg_ui_text(ui, TG_FONT_SMALL, x + 6, y + (h - tg_ui_line_height(ui, TG_FONT_SMALL)) / 2, name, C_TEXT);
+        text_raw(ui, TG_FONT_SMALL, x + 6, y + (h - tg_ui_line_height(ui, TG_FONT_SMALL)) / 2, name, C_TEXT);
     }
     return w;
 }
 
+/* A hint line is translated whole when the language has it (its key words stay as they are);
+ * else each label is translated after its keys are read, so a key word never changes. */
 static void hint_line(tg_ui *ui, int x, int y, int width, const char *line) {
-    line = tr(ui, line);
+    lang_sync(ui);
+    const char *whole = ui->lang_n && line ? lang_find(ui, line, strlen(line)) : NULL;
+    if (whole) line = whole;
     int end = x + width;
     const char *p = line;
     while (p && *p && x < end) {
@@ -1068,15 +1086,20 @@ static void hint_line(tg_ui *ui, int x, int y, int width, const char *line) {
         if (!ndirs && !strncmp(part, "OK", 2) && (part[2] == ' ' || !part[2])) { key = "OK"; label += 2; }
         else if (!ndirs && !strncmp(part, "BACK", 4) && (part[4] == ' ' || !part[4])) { key = "BACK"; label += 4; }
         while (*label == ' ') label++;
+        char shown[320];
+        if (!whole && *label) {
+            snprintf(shown, sizeof shown, "%s", tr(ui, label));
+            label = shown;
+        }
         if ((ndirs || key) && *label >= 'a' && *label <= 'z') *label -= 'a' - 'A';
-        int kw = ndirs ? ndirs * 30 + (ndirs - 1) * 3 : key ? tg_ui_text_width(ui, TG_FONT_SMALL, key) + 12 : 0;
+        int kw = ndirs ? ndirs * 30 + (ndirs - 1) * 3 : key ? width_raw(ui, TG_FONT_SMALL, key) + 12 : 0;
         if (x + kw > end) break;
         for (int i = 0; i < ndirs; i++) x += hint_key(ui, x, y + 3, NULL, dirs[i]) + (i + 1 < ndirs ? 3 : 0);
         if (key) x += hint_key(ui, x, y + 3, key, 0);
         if (kw && *label) x += 7;
         if (*label && x < end) {
-            text_fit(ui, TG_FONT_SMALL, x, y, label, end - x, C_MUTED);
-            x += tg_ui_text_width(ui, TG_FONT_SMALL, label);
+            fit_raw(ui, TG_FONT_SMALL, x, y, label, end - x, C_MUTED);
+            x += width_raw(ui, TG_FONT_SMALL, label);
         }
         x += 18;
         p = sep ? sep + strlen("   ·   ") : NULL;
@@ -1273,7 +1296,7 @@ static int wrap_lines(tg_ui *ui, int font, const char *text, int max_w, char out
             memcpy(buf, p, (size_t)take);
             buf[take] = 0;
             char *sp = strrchr(buf, ' ');
-            if (tg_ui_text_width(ui, font, buf) <= max_w) break;
+            if (width_raw(ui, font, buf) <= max_w) break;
             if (!sp) { if (take > 1) take--; else break; continue; }
             take = (int)(sp - buf);
             if (take <= 0) break;
@@ -1309,8 +1332,8 @@ int tg_ui_dialog(tg_ui *ui, const char *title, const char *text, const char *ok,
         if (text) {
             char lines[3][160];
             int nl = 0;
-            wrap_lines(ui, TG_FONT_BODY, text, w - 80, lines, &nl);
-            for (int i = 0; i < nl; i++) tg_ui_text(ui, TG_FONT_BODY, x + 40, y + 92 + i * 48, lines[i], C_MUTED);
+            wrap_lines(ui, TG_FONT_BODY, tr(ui, text), w - 80, lines, &nl);
+            for (int i = 0; i < nl; i++) text_raw(ui, TG_FONT_BODY, x + 40, y + 92 + i * 48, lines[i], C_MUTED);
         }
         int bw = (w - 3 * 28) / 2, by = y + h - 40 - 84, bh = 84;
         int bxx[2] = { x + 28, x + 28 + bw + 28 };
@@ -1351,7 +1374,7 @@ static int fit_bytes(tg_ui *ui, int font, const char *text, int len, int max_w) 
         while (cut > lo && ((unsigned char)text[cut] & 0xc0) == 0x80) cut--;
         memcpy(buf, text, (size_t)cut);
         buf[cut] = 0;
-        if (cut > lo && tg_ui_text_width(ui, font, buf) <= max_w) lo = cut;
+        if (cut > lo && width_raw(ui, font, buf) <= max_w) lo = cut;
         else hi = mid - 1;
     }
     if (lo) return lo;
@@ -1397,13 +1420,16 @@ int tg_ui_detail(tg_ui *ui, const char *title, const char *text, int level) {
     int lh = tg_ui_line_height(ui, TG_FONT_MONO);
     int vis = (hint_y - 16 - top) / lh;
     int start[DETAIL_LINES], len[DETAIL_LINES];
+    char *shown = strdup(tr(ui, text));  /* translated whole, then wrapped */
+    if (!shown) return -1;
+    text = shown;
     int n = wrap_all(ui, TG_FONT_MONO, text, w - 2 * pad, start, len);
 #ifdef TG_HOST
     detail_text(title, text, start, len, n);
 #endif
     pb box = { x, y, w, h };
     uint32_t *base = malloc((size_t)w * (size_t)h * 4);
-    if (!base) return -1;
+    if (!base) { free(shown); return -1; }
     scrim(ui);
     for (int r = 0; r < h; r++)
         memcpy(base + (size_t)r * w, ui->px + (size_t)(y + r) * TG_UI_W + x, (size_t)w * 4);
@@ -1421,7 +1447,7 @@ int tg_ui_detail(tg_ui *ui, const char *title, const char *text, int level) {
             int k = len[first + i] < 255 ? len[first + i] : 255;
             memcpy(buf, text + start[first + i], (size_t)k);
             buf[k] = 0;
-            tg_ui_text(ui, TG_FONT_MONO, x + pad, top + i * lh, buf,
+            text_raw(ui, TG_FONT_MONO, x + pad, top + i * lh, buf,
                        level ? C_DIAGNOSTIC_TEXT : C_LOG_TEXT);
         }
         char hint[96];
@@ -1436,6 +1462,7 @@ int tg_ui_detail(tg_ui *ui, const char *title, const char *text, int level) {
         if (k == TG_UI_DOWN && first + vis < n) first++;
         if (k == TG_UI_OK || k == TG_UI_BACK || k == TG_UI_LEFT || k == TG_UI_EXIT) {
             free(base);
+            free(shown);
             ui_state_modal_end(ui);
             return k == TG_UI_EXIT ? -1 : 0;
         }

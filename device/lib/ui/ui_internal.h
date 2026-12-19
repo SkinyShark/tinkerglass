@@ -38,6 +38,8 @@ struct tg_ui {
     /* language (<run>/ui/language): its lines, cut in place, and a hash per English text */
     char *lang_buf;
     struct ui_lang_ent { const char *en, *tr; uint32_t hash; } *lang;
+    char *lang_old_buf;              /* the dictionary before the last change, freed at the next one, */
+    struct ui_lang_ent *lang_old;    /* so a text drawn from it stays valid while a frame is drawn */
     int lang_n;
     long long lang_stamp;
     int64_t lang_checked_ms;

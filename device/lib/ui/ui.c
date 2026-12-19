@@ -897,6 +897,8 @@ void tg_ui_close(tg_ui *ui) {
     ui_fonts_free(ui);
     free(ui->lang_buf);
     free(ui->lang);
+    free(ui->lang_old_buf);
+    free(ui->lang_old);
     free(ui->px);
     free(ui->nv12);
     free(ui->st_view); free(ui->st_modal); free(ui->st_last); free(ui->st_out);
