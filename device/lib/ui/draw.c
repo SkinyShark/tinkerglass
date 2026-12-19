@@ -1049,8 +1049,9 @@ static int hint_key(tg_ui *ui, int x, int y, const char *name, int dir) {
     return w;
 }
 
-/* A hint line is translated whole when the language has it (its key words stay as they are);
- * else each label is translated after its keys are read, so a key word never changes. */
+/* A hint line, or one of its parts ("OK  open"), is translated whole when the language has it:
+ * such an entry keeps its key words. Otherwise the label alone is translated after the keys are
+ * read, so a key word never changes. */
 static void hint_line(tg_ui *ui, int x, int y, int width, const char *line) {
     lang_sync(ui);
     const char *whole = ui->lang_n && line ? lang_find(ui, line, strlen(line)) : NULL;
@@ -1064,6 +1065,8 @@ static void hint_line(tg_ui *ui, int x, int y, int width, const char *line) {
         if (len >= (int)sizeof part) len = sizeof part - 1;
         memcpy(part, p, (size_t)len);
         part[len] = 0;
+        const char *whole_part = !whole && ui->lang_n ? lang_find(ui, part, (size_t)len) : NULL;
+        if (whole_part) snprintf(part, sizeof part, "%s", whole_part);
         char *label = part;
         int dirs[4], ndirs = 0;
         const char *key = NULL;
@@ -1086,12 +1089,12 @@ static void hint_line(tg_ui *ui, int x, int y, int width, const char *line) {
         if (!ndirs && !strncmp(part, "OK", 2) && (part[2] == ' ' || !part[2])) { key = "OK"; label += 2; }
         else if (!ndirs && !strncmp(part, "BACK", 4) && (part[4] == ' ' || !part[4])) { key = "BACK"; label += 4; }
         while (*label == ' ') label++;
+        if ((ndirs || key) && *label >= 'a' && *label <= 'z') *label -= 'a' - 'A';
         char shown[320];
-        if (!whole && *label) {
+        if (!whole && !whole_part && *label) {
             snprintf(shown, sizeof shown, "%s", tr(ui, label));
             label = shown;
         }
-        if ((ndirs || key) && *label >= 'a' && *label <= 'z') *label -= 'a' - 'A';
         int kw = ndirs ? ndirs * 30 + (ndirs - 1) * 3 : key ? width_raw(ui, TG_FONT_SMALL, key) + 12 : 0;
         if (x + kw > end) break;
         for (int i = 0; i < ndirs; i++) x += hint_key(ui, x, y + 3, NULL, dirs[i]) + (i + 1 < ndirs ? 3 : 0);
