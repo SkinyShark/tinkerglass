@@ -1296,6 +1296,8 @@ static int wrap_lines(tg_ui *ui, int font, const char *text, int max_w, char out
         char buf[160];
         for (;;) {
             if (take > 159) take = 159;
+            /* never cut inside a UTF-8 character */
+            while (take > 1 && ((unsigned char)p[take] & 0xc0) == 0x80) take--;
             memcpy(buf, p, (size_t)take);
             buf[take] = 0;
             char *sp = strrchr(buf, ' ');
@@ -1423,7 +1425,9 @@ int tg_ui_detail(tg_ui *ui, const char *title, const char *text, int level) {
     int lh = tg_ui_line_height(ui, TG_FONT_MONO);
     int vis = (hint_y - 16 - top) / lh;
     int start[DETAIL_LINES], len[DETAIL_LINES];
-    char *shown = strdup(tr(ui, text));  /* translated whole, then wrapped */
+    /* translated whole, then wrapped and drawn; ui.state keeps the English body */
+    const char *english = text;
+    char *shown = strdup(tr(ui, text));
     if (!shown) return -1;
     text = shown;
     int n = wrap_all(ui, TG_FONT_MONO, text, w - 2 * pad, start, len);
@@ -1458,7 +1462,7 @@ int tg_ui_detail(tg_ui *ui, const char *title, const char *text, int level) {
                               first + vis < n ? first + vis : n, n);
         else snprintf(hint, sizeof hint, "OK  close");
         hint_line(ui, x + pad, hint_y, w - 2 * pad, hint);
-        ui_state_detail(ui, title, text, first, n);
+        ui_state_detail(ui, title, english, first, n);
         tg_ui_present(ui);
         int k = tg_ui_key(ui, -1);
         if (k == TG_UI_UP && first > 0) first--;
